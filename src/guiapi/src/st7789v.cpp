@@ -334,13 +334,103 @@ void st7789v_cmd_ramrd(uint8_t *pdata, uint16_t size) {
     st7789v_rd(pdata, size);
 }
 
-bool st7789v_is_reset_required() {
+namespace {
+/// Reads like st7789v_cmd_rd, but for displays that answer on SDA instead of SDO
+/// (ST7789V wired for 3-line half duplex, IM3 low). Many third-party MINI displays
+/// are wired this way. The command goes out on MOSI, then the SPI switches to
+/// bidirectional mode and the answer is read back on the same line.
+void st7789v_cmd_rd_half_duplex(uint8_t cmd, uint8_t *pdata) {
+    uint16_t tmp_flg = st7789v_flg;
+    if (st7789v_flg & FLG_CS) {
+        st7789v_clr_cs();
+    }
+    if (st7789v_flg & FLG_RS) {
+        st7789v_clr_rs();
+    }
+    HAL_SPI_Transmit(spi_handle_lcd, &cmd, 1, HAL_MAX_DELAY);
+    const uint32_t direction = spi_handle_lcd->Init.Direction;
+    __HAL_SPI_DISABLE(spi_handle_lcd);
+    spi_handle_lcd->Init.Direction = SPI_DIRECTION_1LINE;
+    SET_BIT(spi_handle_lcd->Instance->CR1, SPI_CR1_BIDIMODE);
+    HAL_SPI_Receive(spi_handle_lcd, pdata, ST7789V_MAX_COMMAND_READ_LENGHT, 10);
+    __HAL_SPI_DISABLE(spi_handle_lcd);
+    CLEAR_BIT(spi_handle_lcd->Instance->CR1, SPI_CR1_BIDIMODE | SPI_CR1_BIDIOE);
+    spi_handle_lcd->Init.Direction = direction;
+    __HAL_SPI_CLEAR_OVRFLAG(spi_handle_lcd);
+    if (tmp_flg & FLG_CS) {
+        st7789v_set_cs();
+    }
+}
+
+/// How the connected display answers a read; found on the first checks after start-up.
+enum class ReadMode : uint8_t {
+    unknown,
+    full_duplex, ///< answers on SDO, like the original Prusa display
+    half_duplex, ///< answers on SDA; compared against its first good answer
+    none, ///< gives no usable answer, so it cannot be checked
+};
+
+ReadMode read_mode = ReadMode::unknown;
+uint8_t read_failures = 0;
+uint8_t half_duplex_good_answer[ST7789V_MAX_COMMAND_READ_LENGHT] = {};
+
+/// Reset-and-check rounds before a silent display is taken as one that cannot answer.
+/// Without this limit such a display would be reset every check, which shows as
+/// white flashing (prusa3d/Prusa-Firmware-Buddy#3277).
+constexpr uint8_t MAX_READ_FAILURES = 3;
+
+bool full_duplex_answer_ok() {
     uint8_t pdata[ST7789V_MAX_COMMAND_READ_LENGHT] = { 0x00 };
     st7789v_cmd_rd(CMD_MADCTLRD, pdata);
-    if ((pdata[1] != 0xE0 && pdata[1] != 0xF0 && pdata[1] != 0xF8)) {
-        return true;
+    return pdata[1] == 0xE0 || pdata[1] == 0xF0 || pdata[1] == 0xF8;
+}
+
+/// A half-duplex answer is usable when two reads agree and the line is not stuck.
+bool read_half_duplex_answer(uint8_t *answer) {
+    uint8_t second[ST7789V_MAX_COMMAND_READ_LENGHT] = { 0x00 };
+    st7789v_cmd_rd_half_duplex(CMD_MADCTLRD, answer);
+    st7789v_cmd_rd_half_duplex(CMD_MADCTLRD, second);
+    if (memcmp(answer, second, ST7789V_MAX_COMMAND_READ_LENGHT) != 0) {
+        return false;
     }
-    return false;
+    bool all_low = true;
+    bool all_high = true;
+    for (uint8_t i = 0; i < ST7789V_MAX_COMMAND_READ_LENGHT; i++) {
+        all_low &= answer[i] == 0x00;
+        all_high &= answer[i] == 0xFF;
+    }
+    return !all_low && !all_high;
+}
+} // namespace
+
+bool st7789v_is_reset_required() {
+    switch (read_mode) {
+    case ReadMode::full_duplex:
+        return !full_duplex_answer_ok();
+    case ReadMode::half_duplex: {
+        uint8_t pdata[ST7789V_MAX_COMMAND_READ_LENGHT] = { 0x00 };
+        st7789v_cmd_rd_half_duplex(CMD_MADCTLRD, pdata);
+        return memcmp(pdata, half_duplex_good_answer, ST7789V_MAX_COMMAND_READ_LENGHT) != 0;
+    }
+    case ReadMode::none:
+        return false;
+    case ReadMode::unknown:
+        break;
+    }
+
+    if (full_duplex_answer_ok()) {
+        read_mode = ReadMode::full_duplex;
+        return false;
+    }
+    if (read_half_duplex_answer(half_duplex_good_answer)) {
+        read_mode = ReadMode::half_duplex;
+        return false;
+    }
+    if (++read_failures >= MAX_READ_FAILURES) {
+        read_mode = ReadMode::none;
+        return false;
+    }
+    return true;
 }
 
 void st7789v_init_ctl_pins(void) {
